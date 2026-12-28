@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+perf-bisect-out/
+perf_incidents.json
+perf-incidents/
+.env
+.DS_Store
