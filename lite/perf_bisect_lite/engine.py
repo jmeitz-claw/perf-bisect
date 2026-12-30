@@ -27,7 +27,7 @@ import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 MODES = ("wall_ms", "max_rss_kb", "metric_json", "metric_regex")
 DIRECTIONS = ("higher_is_worse", "lower_is_worse")
@@ -422,6 +422,33 @@ def _run_once(wt: str, argv: List[str], timeout: float) -> RunResult:
 
 
 
+MAX_RUNS_PER_COMMIT = 10000
+
+
+def _check_count(name: str, value: Any, minimum: int) -> int:
+    try:
+        v = int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise PerfBisectError("%s must be an integer, got %r" % (name, value))
+    if v < minimum:
+        raise PerfBisectError("%s must be %d or more (got %d)" % (name, minimum, v))
+    if v > MAX_RUNS_PER_COMMIT:
+        raise PerfBisectError("%s must be at most %d (got %d)" % (name, MAX_RUNS_PER_COMMIT, v))
+    return v
+
+
+def _check_finite_nonneg(name: str, value: Any) -> float:
+    try:
+        v = float(value or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        raise PerfBisectError("%s must be a number, got %r" % (name, value))
+    if not math.isfinite(v):
+        raise PerfBisectError("%s must be a finite number, got %r" % (name, value))
+    if v < 0:
+        raise PerfBisectError("%s must be >= 0" % name)
+    return v
+
+
 class BenchSpec:
     def __init__(self, bench_cmd: Any, mode: str = "wall_ms", metric_key: str = "metric",
                  metric_regex: Optional[str] = None, direction: str = "higher_is_worse",
@@ -449,16 +476,21 @@ class BenchSpec:
                 raise PerfBisectError("metric_regex must contain a capture group for the metric value")
         self.metric_regex = metric_regex
         self.direction = direction
-        self.warmup = max(0, int(warmup))
-        self.samples = max(1, int(samples))
-        self.extra_samples = max(0, int(extra_samples))
+        self.warmup = _check_count("warmup", warmup, 0)
+        self.samples = _check_count("samples", samples, 1)
+        self.extra_samples = _check_count("extra_samples", extra_samples, 0)
         self.timeout = float(timeout)
+        if not math.isfinite(self.timeout):
+            raise PerfBisectError("timeout must be a finite number of seconds, got %r" % (timeout,))
         if self.timeout <= 0:
             raise PerfBisectError("timeout must be > 0 seconds")
         self.setup_argv = normalize_cmd(setup_cmd)
         self.skip_codes = normalize_skip_codes(skip_exit_codes)
         self.timeout_as_bad = bool(timeout_as_bad)
-        self.max_samples = max(self.samples, int(max_samples)) if max_samples else self.samples * 2
+        if max_samples:
+            self.max_samples = max(self.samples, _check_count("max_samples", max_samples, 1))
+        else:
+            self.max_samples = self.samples * 2
 
     @property
     def label(self) -> str:
@@ -792,6 +824,48 @@ def _pick_candidate(good_idx: int, bad_idx: int, skipped: set) -> Optional[int]:
     return None
 
 
+# ------------------------------------------------------- signal cleanup ---
+# Disposable worktrees created by this process, removed on SIGTERM/SIGHUP so a
+# killed run does not leave temp checkouts or stale worktree registrations.
+_LIVE_WORKTREES: List["_Worktree"] = []
+_SIGNALS_INSTALLED = False
+
+
+def _cleanup_live_worktrees() -> None:
+    for holder in list(_LIVE_WORKTREES):
+        try:
+            holder.__exit__(None, None, None)
+        except Exception:
+            pass
+
+
+def _install_signal_cleanup() -> None:
+    global _SIGNALS_INSTALLED
+    if _SIGNALS_INSTALLED or threading.current_thread() is not threading.main_thread():
+        return
+    import atexit
+    atexit.register(_cleanup_live_worktrees)
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            prev = signal.getsignal(sig)
+
+            def handler(signum: int, frame: Any, prev: Any = prev) -> None:
+                _cleanup_live_worktrees()
+                if callable(prev) and prev not in (signal.SIG_DFL, signal.SIG_IGN):
+                    prev(signum, frame)
+                    return
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+            signal.signal(sig, handler)
+        except (ValueError, OSError):
+            pass
+    _SIGNALS_INSTALLED = True
+
+
 class _Worktree:
     def __init__(self, repo: str, sha: str) -> None:
         self.repo = repo
@@ -801,9 +875,15 @@ class _Worktree:
         self.added = False
 
     def __enter__(self) -> "_Worktree":
+        _install_signal_cleanup()
         self.tmp_parent = tempfile.mkdtemp(prefix="perf-bisect-")
+        _LIVE_WORKTREES.append(self)
         self.path = os.path.join(self.tmp_parent, "wt")
-        _git(self.repo, ["worktree", "add", "--detach", "--quiet", self.path, self.sha])
+        try:
+            _git(self.repo, ["worktree", "add", "--detach", "--quiet", self.path, self.sha])
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         self.added = True
         return self
 
@@ -813,6 +893,8 @@ class _Worktree:
         if self.tmp_parent:
             shutil.rmtree(self.tmp_parent, ignore_errors=True)
         _git(self.repo, ["worktree", "prune"], check=False)
+        if self in _LIVE_WORKTREES:
+            _LIVE_WORKTREES.remove(self)
 
     def removed(self) -> bool:
         return (bool(self.tmp_parent) and not os.path.exists(self.tmp_parent)
@@ -866,9 +948,13 @@ def probe_perf_bisect(repo_path: str, bench_cmd: Any, good_ref: Optional[str] = 
                      warmup=warmup, samples=samples, extra_samples=extra_samples, timeout=timeout,
                      setup_cmd=setup_cmd, skip_exit_codes=skip_exit_codes, timeout_as_bad=timeout_as_bad,
                      max_samples=max_samples)
-    min_abs_delta = float(min_abs_delta or 0.0)
-    if min_abs_delta < 0:
-        raise PerfBisectError("min_abs_delta must be >= 0")
+    min_abs_delta = _check_finite_nonneg("min_abs_delta", min_abs_delta)
+    threshold_pct = _check_finite_nonneg("threshold_pct", threshold_pct)
+    threshold_abs = _check_finite_nonneg("threshold_abs", threshold_abs)
+    if int(max_commits) < 1:
+        raise PerfBisectError("max_commits must be 1 or more (got %d)" % int(max_commits))
+    if ab_pairs is not None and ab_pairs:
+        ab_pairs = _check_count("ab_pairs", ab_pairs, 1)
     overlay_list = normalize_overlay_paths(overlay_paths)
     result.update(spec.to_dict())
     result.update({"overlay_paths": overlay_list, "threshold_pct": float(threshold_pct),
@@ -1081,6 +1167,30 @@ def _bisect_in_worktree(repo: str, wt: str, seq: List[str], good_ref: str, bad_r
                                   "commit is one of %s. No single commit blamed." % ", ".join(c[:10] for c in cands)})
         return
 
+    bisect_first_bad_idx = bad_idx
+    earlier_idx, earlier_steps = (None, [])
+    if not bad.get("timed_out") and bad_idx > 1:
+        earlier_idx, earlier_steps = _multi_regression_scan(
+            repo, measure, seq, good, bad_idx, skipped, direction, threshold_pct, threshold_abs,
+            noise_guard, min_abs_delta)
+    if earlier_idx is not None:
+        good_idx = earlier_idx - 1
+        while good_idx > 0 and good_idx in skipped:
+            good_idx -= 1
+        bad_idx = earlier_idx
+        result["multi_regression"] = {
+            "detected": True,
+            "bisect_culprit_sha": seq[bisect_first_bad_idx],
+            "note": "An earlier, smaller regression was found before the commit the midpoint bisect blamed.",
+        }
+    if earlier_idx is not None:
+        # Measurements taken only by the earlier-regression scan still need the 1.1.0 fields.
+        for idx, default_cls in ((bad_idx, "regressed"), (good_idx, "fast")):
+            scanned = cache.get(idx)
+            if scanned is not None:
+                scanned.setdefault("classification", "regressed" if scanned.get("timed_out") else default_cls)
+                if not scanned.get("timed_out") and scanned.get("median") is not None:
+                    scanned.setdefault("in_ambiguous_band", band[0] <= scanned["median"] <= band[1])
     first_bad = seq[bad_idx]
     parent_sha = seq[good_idx]
     info = commit_info(repo, first_bad)
@@ -1119,6 +1229,194 @@ def _bisect_in_worktree(repo: str, wt: str, seq: List[str], good_ref: str, bad_r
             rp["ab_verification"] = _interleaved_revert_ab(repo, bad_sha, first_bad, spec, overlay,
                                                            opts.get("ab_pairs"), min_abs_delta)
         result["revert_proof"] = rp
+        if rp.get("status") == "conflict" and (rp.get("culprit_revert") or {}).get("status") == "proven_speedup_at_culprit":
+            # Compatibility: status stays "proven" (the 1.1.0 contract); the fallback is reported separately.
+            result["proof_method"] = "fallback"
+            result["status_detail"] = ("Reverting the culprit on top of bad_ref conflicted; the proof comes from "
+                                       "reverting it on the culprit commit itself.")
+            result["summary"] = result.get("summary", "") + " Confirmed via fallback proof (revert on the culprit commit)."
+    if earlier_idx is not None or True:
+        regs = []
+        prev_idx = 0
+        scan_steps = list(earlier_steps) + [{"index": bisect_first_bad_idx, "sha": seq[bisect_first_bad_idx]}]
+        for st in scan_steps:
+            i = st["index"]
+            rec_i = cache.get(i) or {}
+            p_i = i - 1
+            while p_i > 0 and p_i in skipped:
+                p_i -= 1
+            base_rec = cache.get(p_i) or good
+            d_abs_i, d_pct_i = (None, None)
+            if rec_i.get("median") is not None and base_rec.get("median") is not None:
+                d_abs_i, d_pct_i = regression_delta(base_rec["median"], rec_i["median"], direction)
+            regs.append({"sha": seq[i], "short_sha": seq[i][:10], "subject": commit_subject(repo, seq[i]),
+                         "previous_sha": seq[p_i], "median": rec_i.get("median"),
+                         "previous_median": base_rec.get("median"), "delta_abs": d_abs_i, "delta_pct": d_pct_i})
+            prev_idx = i
+        # later regressions after the bisect culprit, found by segment bisection (not a linear scan)
+        # Start from the earliest reported step so regressions between an earlier culprit and the
+        # bisect culprit are not skipped; steps already reported are not repeated.
+        scan_from = min([bisect_first_bad_idx] + [st["index"] for st in earlier_steps])
+        known = {st["index"] for st in scan_steps}
+        for i in _later_regression_steps(measure, seq, scan_from, skipped, direction, threshold_pct,
+                                         threshold_abs, noise_guard, min_abs_delta):
+            if i in known or i <= scan_from:
+                continue
+            rec_i = cache.get(i) or {}
+            p_i = i - 1
+            while p_i > 0 and (p_i in skipped or not (cache.get(p_i) or {}).get("measurable", True)):
+                p_i -= 1
+            base_rec = cache.get(p_i) or {}
+            d_abs_i, d_pct_i = (None, None)
+            if rec_i.get("median") is not None and base_rec.get("median") is not None:
+                d_abs_i, d_pct_i = regression_delta(base_rec["median"], rec_i["median"], direction)
+            regs.append({"sha": seq[i], "short_sha": seq[i][:10], "subject": commit_subject(repo, seq[i]),
+                         "previous_sha": seq[p_i], "median": rec_i.get("median"),
+                         "previous_median": base_rec.get("median"), "delta_abs": d_abs_i, "delta_pct": d_pct_i})
+        order = {sha: i for i, sha in enumerate(seq)}
+        regs.sort(key=lambda r: order.get(r["sha"], 0))
+        result["regressions"] = regs
+        result["regression_count"] = len(regs)
+        if len(regs) > 1:
+            result["summary"] += (" %d regression steps in this range: %s."
+                                  % (len(regs), ", ".join(r["short_sha"] for r in regs)))
+        result["measurements"] = {seq[i]: _public_measurement(cache[i]) for i in sorted(cache)}
+    if cache:
+        result["commits_measured"] = len(cache)
+        result["commits_in_sequence"] = len(seq)
+
+
+def _multi_regression_scan(repo: str, measure: Any, seq: List[str], good: Dict[str, Any], bad_idx: int,
+                           skipped: Dict[int, str], direction: str, threshold_pct: float, threshold_abs: float,
+                           noise_guard: bool, min_abs_delta: float) -> Tuple[Optional[int], List[Dict[str, Any]]]:
+    """Look for an earlier, smaller regression that the midpoint cutoff classified as fast.
+
+    The segment good_ref..commit-before-culprit is re-bisected against its own endpoint: if that
+    endpoint is still clearly regressed versus good_ref, the earlier segment is searched the same
+    way, recursively. Returns (earlier culprit index or None, ordered list of regression steps)."""
+    steps: List[Dict[str, Any]] = []
+    earliest: Optional[int] = None
+    hi = bad_idx
+    guard = 0
+    while guard < len(seq) + 1:
+        guard += 1
+        # endpoint of the segment before the current culprit: nearest measurable commit before hi
+        e = hi - 1
+        while e > 0 and (e in skipped or not measure(e, "multi_regression_scan").get("measurable")):
+            e -= 1
+        if e <= 0:
+            break
+        end = measure(e, "multi_regression_scan")
+        if end.get("timed_out"):
+            sep_ok = True
+        else:
+            sep_ok = separation_check(good, end, direction, threshold_pct, threshold_abs, noise_guard,
+                                      min_abs_delta)["separated"]
+        if not sep_ok:
+            break
+        # bisect (0, e] with cutoff between good and the segment endpoint
+        if end.get("timed_out"):
+            gm = float(good["median"])
+            frac = max(float(threshold_pct), 0.0) / 100.0
+            if direction == "higher_is_worse":
+                cut = gm + max(abs(gm) * frac, float(threshold_abs), min_abs_delta)
+            else:
+                cut = gm - max(abs(gm) * frac, float(threshold_abs), min_abs_delta)
+        else:
+            cut = (good["median"] + end["median"]) / 2.0
+        lo, hi2 = 0, e
+        local_skip = set(skipped)
+        while True:
+            cand = _pick_candidate(lo, hi2, local_skip)
+            if cand is None:
+                break
+            rec = measure(cand, "multi_regression_scan")
+            if not rec.get("measurable"):
+                local_skip.add(cand)
+                continue
+            if rec.get("timed_out") or classify(rec["median"], cut, direction) == "regressed":
+                hi2 = cand
+            else:
+                lo = cand
+        if hi2 - lo > 1:
+            break  # skipped commits on the boundary: cannot name a single earlier culprit
+        found = hi2
+        steps.append({"index": found, "sha": seq[found], "segment_end_sha": seq[e]})
+        earliest = found
+        hi = found
+    steps.reverse()
+    return earliest, steps
+
+
+def _later_regression_steps(measure: Any, seq: List[str], start: int, skipped: Dict[int, str], direction: str,
+                            threshold_pct: float, threshold_abs: float, noise_guard: bool,
+                            min_abs_delta: float) -> List[int]:
+    """Find regression steps after index start by segment bisection (logarithmic per step).
+
+    A segment (lo, end] holds a further slowdown only if its end is clearly separated (worse) from
+    its start level. The leftmost commit in the segment that is itself clearly separated from the
+    start level is the next step (a midpoint cutoff would skip a small step that a later, larger
+    step dwarfs). The search then continues after that step."""
+    found: List[int] = []
+    n = len(seq)
+
+    def ok(i: int) -> bool:
+        if i in skipped:
+            return False
+        rec = measure(i, "multi_regression_scan")
+        return bool(rec.get("measurable"))
+
+    def separated(base: Dict[str, Any], i: int) -> bool:
+        rec = measure(i, "multi_regression_scan")
+        if rec.get("timed_out"):
+            return not base.get("timed_out")
+        if base.get("timed_out") or rec.get("median") is None or base.get("median") is None:
+            return False
+        return bool(separation_check(base, rec, direction, threshold_pct, threshold_abs, noise_guard,
+                                     min_abs_delta)["separated"])
+
+    lo = start
+    guard = 0
+    while lo < n - 1 and guard < 4 * n + 10:
+        guard += 1
+        if not ok(lo):
+            nxt = lo + 1
+            while nxt < n and not ok(nxt):
+                nxt += 1
+            if nxt >= n:
+                break
+            lo = nxt
+            continue
+        base = measure(lo, "multi_regression_scan")
+        end = n - 1
+        while end > lo and not ok(end):
+            end -= 1
+        if end <= lo or not separated(base, end):
+            break
+        a, b = lo, end  # a is not separated (the baseline), b is separated
+        inner = 0
+        while b - a > 1 and inner < 4 * n + 10:
+            inner += 1
+            mid = (a + b) // 2
+            m = mid
+            while m > a and not ok(m):
+                m -= 1
+            if m <= a:
+                m = mid
+                while m < b and not ok(m):
+                    m += 1
+                if m >= b:
+                    break
+            if separated(base, m):
+                b = m
+            else:
+                a = m
+        step = b
+        if step <= lo or not ok(step) or not separated(base, step):
+            break
+        found.append(step)
+        lo = step
+    return found
 
 
 def _counterfactual_revert(wt: str, first_bad: str, bad_sha: str, bad_ref: str, spec: BenchSpec,

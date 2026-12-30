@@ -6,7 +6,78 @@ import json
 import sys
 from typing import Any, List, Optional
 
-from .engine import PerfBisectError, __version__, measure_ref, probe_perf_bisect
+from .engine import PerfBisectError
+
+PROVEN_STATUSES = ("proven", "proven_via_fallback")  # legacy value kept for compatibility
+
+# Opt-in CI exit codes (--exit-codes ci):
+CI_EXIT_CODES = {"regression": 1, "no_regression": 0, "inconclusive": 3, "input_error": 2}
+
+
+def ci_exit_code(status):
+    """Map a result status to the opt-in CI exit code."""
+    if status in PROVEN_STATUSES:
+        return 1
+    if status == "noisy_or_no_regression":
+        return 0
+    if status in ("commands_not_allowed", "not_a_git_repo", "unknown_ref", "invalid_range", "empty_range",
+                  "good_ref_required"):
+        return 2
+    return 3
+
+from .engine import __version__, measure_ref, probe_perf_bisect
+
+
+def _display_subject(subject):
+    """Shorten a commit subject for human-readable output; JSON keeps the full subject."""
+    if isinstance(subject, str) and len(subject) > 200:
+        return subject[:200] + "\u2026"
+    return subject
+
+
+def _display_summary(result, text):
+    fb = result.get("first_bad_commit") or {}
+    if isinstance(text, str) and isinstance(fb, dict):
+        subject = fb.get("subject")
+        if isinstance(subject, str) and len(subject) > 200:
+            return text.replace(subject, _display_subject(subject), 1)
+    return text
+
+
+def _gh_escape_data(s: str) -> str:
+    return s.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _gh_escape_prop(s: str) -> str:
+    return _gh_escape_data(s).replace(":", "%3A").replace(",", "%2C")
+
+
+def github_annotations(result: Any) -> List[str]:
+    """GitHub Actions workflow commands, one per regression step."""
+    lines = []
+    status = result.get("status")
+    if status not in PROVEN_STATUSES:
+        return lines
+    regs = result.get("regressions") or []
+    if not regs and result.get("first_bad_commit"):
+        regs = [result["first_bad_commit"]]
+    for i, reg in enumerate(regs):
+        files = reg.get("changed_files")
+        if files is None and i == 0:
+            files = (result.get("first_bad_commit") or {}).get("changed_files")
+        msg = "Performance regression introduced by %s (%s)" % (reg.get("short_sha") or str(reg.get("sha", ""))[:10],
+                                                               _display_subject(reg.get("subject")) or "")
+        if reg.get("delta_pct") is not None:
+            msg += ": %+.1f%% versus its parent" % reg["delta_pct"]
+        kind = "error" if i == 0 else "warning"
+        title = "perf-bisect regression step %d" % (i + 1)
+        targets = list(files or []) or [None]
+        for f in targets:
+            props = "title=%s" % _gh_escape_prop(title)
+            if f:
+                props = "file=%s,%s" % (_gh_escape_prop(str(f)), props)
+            lines.append("::%s %s::%s" % (kind, props, _gh_escape_data(msg)))
+    return lines
 
 
 def _add_bench_opts(p: argparse.ArgumentParser, bisect: bool = True) -> None:
@@ -71,12 +142,12 @@ def _emit(result: Any, as_json: bool) -> None:
     if as_json:
         print(json.dumps(result, indent=2, sort_keys=True))
         return
-    print("status: %s" % result.get("status"))
+    print("status: %s%s" % (result.get("status"), " (confirmed via fallback proof)" if result.get("proof_method") == "fallback" else ""))
     if result.get("summary"):
-        print(result["summary"])
+        print(_display_summary(result, result["summary"]))
     fb = result.get("first_bad_commit")
     if fb:
-        print("first_bad_commit: %s %s" % (fb.get("short_sha"), fb.get("subject")))
+        print("first_bad_commit: %s %s" % (fb.get("short_sha"), _display_subject(fb.get("subject"))))
         print("changed_files: %s" % (", ".join(fb.get("changed_files") or []) or "_none_"))
     rp = result.get("revert_proof")
     if rp:
@@ -99,6 +170,13 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("bisect", help="statistical performance regression bisect + counterfactual revert proof")
     _add_bench_opts(b)
     b.add_argument("--json", action="store_true", help="print the full JSON result")
+    b.add_argument("--github-annotations", action="store_true",
+                   help="also print GitHub Actions workflow-command annotations for each regression")
+    b.add_argument("--fail-on-regression", action="store_true",
+                   help="exit 1 when a regression is proven (legacy exit codes exit 0 for a proven regression)")
+    b.add_argument("--exit-codes", choices=["legacy", "ci"], default="legacy",
+                   help="legacy (default): 0 proven or no regression, 1 otherwise, 2 input error. "
+                        "ci: 0 no regression, 1 regression proven, 2 input error, 3 inconclusive")
 
     m = sub.add_parser("measure", help="measure one ref in a disposable worktree")
     _add_bench_opts(m, bisect=False)
@@ -144,7 +222,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             _emit(rep, False)
             demo = rep.get("demo", {})
             fb = (rep.get("first_bad_commit") or {}).get("sha")
-            ok = rep.get("status") == "proven" and fb == demo.get("expected_first_bad")
+            ok = rep.get("status") in PROVEN_STATUSES and fb == demo.get("expected_first_bad")
             print("demo: %s" % ("PASSED - found the planted slowdown commit" if ok else "FAILED"))
             return 0 if ok else 1
         if a.command == "measure":
@@ -155,10 +233,28 @@ def main(argv: Optional[List[str]] = None) -> int:
         if a.command == "bisect":
             res = probe_perf_bisect(a.repo, a.bench_cmd, good_ref=a.good_ref, bad_ref=a.bad_ref, **_bisect_kwargs(a))
             _emit(res, a.json)
-            return 0 if res.get("status") in ("proven", "noisy_or_no_regression") else 1
+            if getattr(a, "github_annotations", False):
+                for line in github_annotations(res):
+                    print(line)
+            if getattr(a, "exit_codes", "legacy") == "ci":
+                return ci_exit_code(res.get("status"))
+            rc = 0 if res.get("status") in PROVEN_STATUSES + ("noisy_or_no_regression",) else 1
+            if getattr(a, "fail_on_regression", False) and res.get("status") in PROVEN_STATUSES:
+                rc = 1
+            return rc
     except PerfBisectError as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
+    except OSError as exc:
+        if isinstance(exc, FileNotFoundError) and exc.filename == "git":
+            print("error: git was not found on PATH; PerfBisect needs git to read the repository history",
+                  file=sys.stderr)
+        else:
+            print("error: file system error: %s" % exc, file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
     except FileNotFoundError as exc:
         if exc.filename == "git":
             print("error: git was not found on PATH; PerfBisect needs git to read the repository history",
